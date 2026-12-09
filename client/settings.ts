@@ -996,7 +996,8 @@ export function SettingsView(props: { t: Translate; store: StoreValue; onClose?:
       h(
         'div',
         { className: 'dshgt-period-list' },
-        ...(['daily', 'weekly', 'monthly'] as Period[]).map((period) =>
+        // 只列出本设置实际启用的周期；编辑中临时清空时回退三榜，避免卡片空白。
+        ...(draft.schedule.periods.length > 0 ? draft.schedule.periods : (['daily', 'weekly', 'monthly'] as Period[])).map((period) =>
           h(
             'div',
             { key: period, className: 'dshgt-period' },
@@ -1028,8 +1029,14 @@ export function SettingsView(props: { t: Translate; store: StoreValue; onClose?:
     h(
       Row,
       { label: t('schedule.periods') },
-      h('span', { className: 'dshgt-hint' }, t('schedule.periods.value')),
+      h(Chips, {
+        values: ['daily', 'weekly', 'monthly'] as Period[],
+        selected: draft.schedule.periods,
+        labels: { daily: t('period.daily'), weekly: t('period.weekly'), monthly: t('period.monthly') },
+        onChange: (next: string[]) => update((draftNext) => { draftNext.schedule.periods = next as Period[]; }),
+      }),
     ),
+    h('p', { className: 'dshgt-hint' }, t('schedule.periods.value')),
     h('p', { className: 'dshgt-hint' }, t('schedule.source')),
     h('h4', { className: 'dshgt-subhead' }, t('card.summarize.title')),
     h(

@@ -157,7 +157,7 @@ export function Toggle(props: { checked: boolean; onChange: (next: boolean) => v
   );
 }
 
-export function Chips(props: { values: string[]; selected: string[]; onChange: (next: string[]) => void }): any {
+export function Chips(props: { values: string[]; selected: string[]; onChange: (next: string[]) => void; labels?: Record<string, string> }): any {
   return h(
     'div',
     { className: 'dshgt-chips' },
@@ -174,7 +174,7 @@ export function Chips(props: { values: string[]; selected: string[]; onChange: (
               props.selected.includes(value) ? props.selected.filter((item) => item !== value) : [...props.selected, value],
             ),
         },
-        value,
+        props.labels?.[value] ?? value,
       ),
     ),
   );

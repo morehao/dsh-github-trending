@@ -533,12 +533,20 @@ function autoNumber(value: unknown, fallback: 'auto' | number): 'auto' | number 
 }
 
 /**
- * 周期列表归一：现在固定为「日/周/月」三周期全产出，不再由用户勾选。
- * 无论输入是什么（含旧版只有 `daily`、显式空数组），都统一收敛为 `PERIODS`，
- * 保证旧配置升级后也能自动产出三榜。保留该函数以便集中管理这一收敛。
+ * 周期列表归一：过滤非法值、去重、保持 `PERIODS` 的稳定顺序。
+ *
+ * - **缺失 / 非数组**（字段不存在、旧版无该键）→ 回退 `fallback`，保证旧配置升级后仍产出三榜；
+ * - **显式数组**（哪怕空数组或全非法）→ 按用户输入过滤，空就留空。
+ *   留空不在这里悄悄改成三榜，交给 `validateSettings` 报「至少选一个周期」，
+ *   避免「用户取消勾选后又被静默改回三榜」这种写了不生效的陷阱。
  */
-function periodList(_value: unknown, _fallback: Period[]): Period[] {
-  return [...PERIODS];
+function periodList(value: unknown, fallback: Period[]): Period[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const picked = new Set<Period>();
+  for (const item of value) {
+    if (isPeriod(item)) picked.add(item);
+  }
+  return PERIODS.filter((period) => picked.has(period));
 }
 
 /**
@@ -963,6 +971,10 @@ export function validateSettings(settings: Settings, providers: readonly string[
   if (!isValidTimezone(schedule.timezone)) {
     problems.push({ field: 'schedule.timezone', code: 'CONFIG_INVALID', message: '时区必须是 IANA 名称（如 Asia/Shanghai）' });
   }
+  // 周期至少保留一项：设置页可以只勾周榜/月榜，但不能一个都不勾（否则调度永远不触发）。
+  if (schedule.enabled && schedule.periods.length === 0) {
+    problems.push({ field: 'schedule.periods', code: 'CONFIG_INVALID', message: '至少选择一个产出周期（日榜 / 周榜 / 月榜）' });
+  }
   // notify.*（核心 `notify` 段，core ≥ 0.8.9）。只在启用时做「至少一个分区 / 至少一个渠道」的结构校验，
   // 关闭时整段旁路，不因未配置的渠道卡阻塞保存（用户可能只切总开关、还没填渠道）。
   const { notify } = settings;
@@ -1249,11 +1261,11 @@ export function toCoreConfig(
       dir: settings.output.dir,
       branchPrefix: 'trending/',
       retentionDays: 90,
-      // 分支模式下插件每次调度都跑日/周/月三个周期（periodList 固定返回全部
-      // 周期），三个兄弟分支都要写同一份 trending/index.md —— 第一个 PR 合完，
-      // 第二个就冲突。把同一天的周期合并到一条分支（per-date）后，索引在一条
-      // 分支上自然累计，一个 PR 带齐当期全部产物。direct 模式直接提交基线分支，
-      // 不涉及分支布局，保持 per-period 以免改变旧核心行为。
+      // 分支模式下，同一天可能跑多个周期（日/周/月按 `schedule.periods` 子集），
+      // 这些兄弟分支都要写同一份 trending/index.md —— 第一个 PR 合完，第二个就冲突。
+      // 把同一天的周期合并到一条分支（per-date）后，索引在一条分支上自然累计，一个 PR
+      // 带齐当期全部产物。周期子集只影响「这一天有几个周期」、不影响分组方式，per-date 依旧成立。
+      // direct 模式直接提交基线分支，不涉及分支布局，保持 per-period 以免改变旧核心行为。
       branchGrouping: settings.repo.commitMode === 'branch' ? 'per-date' : 'per-period',
     },
   };

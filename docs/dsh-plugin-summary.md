@@ -92,7 +92,7 @@
 | `releases.schedule.enabled` / `weekday` / `time` / `timezone` | `true` / `1` / `08:00:00` / `Asia/Shanghai` | 每周订阅行程（插件 tick，`weekday` ISO 1=周一…7=周日）；不写进核心 YAML |
 | `output.dir` | `trending` | 仓库内相对目录 |
 | `schedule.enabled` / `time` / `timezone` | `true` / `08:30:00` / `Asia/Shanghai` | 复用宿主 `schedule` 服务 |
-| `schedule.periods` | `daily,weekly,monthly` | 定时自动产出的周期：默认三周期全产出（无需勾选），日=每天、周=周日、月=月末 |
+| `schedule.periods` | `daily,weekly,monthly` | 定时自动产出的周期，设置页可勾选（至少一项）；字段缺失时回退三周期全产出，日=每天、周=周日、月=月末 |
 
 > 订阅列表**不在 settings.json**：版本化在数据仓 `<output.dir>/subscriptions.yaml`，经核心 `subscribe` IPC 读改。
 > 已删除的配置项：`source.type`、`source.instanceUrl`（内容来源只剩本地二进制）、`core.path`（只保留 `TRENDING_DIGEST_CORE` 环境变量作为开发/排障逃逸口）、`releases.enabled`（订阅常开，是否有产出由订阅列表决定）。订阅与摘要相关字段以 `src/config.ts` 为准（核心没有的字段插件不造）。
