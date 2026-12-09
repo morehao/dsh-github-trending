@@ -111,26 +111,33 @@ test('周期枚举：since 支持 monthly，非法值回落 daily', () => {
   assert.equal(config.normalizeSettings({ trending: { since: 'hourly' } }).trending.since, 'daily');
 });
 
-test('schedule.periods：固定三周期全产出，任何输入都收敛为日/周/月', () => {
+test('schedule.periods：缺省回退三榜，合法子集保留，乱序/重复/非法值收敛', () => {
+  // 字段缺失（旧配置无该键）回退日/周/月三榜
   assert.deepEqual(config.normalizeSettings({}).schedule.periods, ['daily', 'weekly', 'monthly']);
-  // 旧版只存了 daily 也升级成三周期
-  assert.deepEqual(config.normalizeSettings({ schedule: { periods: ['daily'] } }).schedule.periods, ['daily', 'weekly', 'monthly']);
-  // 乱序/重复/非法值一律归一为规范三周期
+  // 显式子集按 PERIODS 顺序保留（尊重用户选择，不再强升三榜）
+  assert.deepEqual(config.normalizeSettings({ schedule: { periods: ['daily'] } }).schedule.periods, ['daily']);
+  // 乱序/重复/非法值 → 过滤去重后按规范顺序
   assert.deepEqual(
     config.normalizeSettings({ schedule: { periods: ['monthly', 'daily', 'daily', 'bogus'] } }).schedule.periods,
-    ['daily', 'weekly', 'monthly'],
+    ['daily', 'monthly'],
   );
-  // 显式空数组也收敛为三周期（不再允许「一个都不选」）
-  assert.deepEqual(config.normalizeSettings({ schedule: { periods: [] } }).schedule.periods, ['daily', 'weekly', 'monthly']);
+  // 显式空数组归一为空，由 validateSettings 报错（不静默改回三榜）
+  assert.deepEqual(config.normalizeSettings({ schedule: { periods: [] } }).schedule.periods, []);
 });
 
-test('校验：周期固定三周期，不再因 period 为空而报错', () => {
-  const settings = config.normalizeSettings({
+test('校验：调度开启但周期为空报错；关闭时不报', () => {
+  const on = config.normalizeSettings({
     model: { provider: 'deepseek', model: 'x' },
     repo: { path: '/tmp/x' },
-    schedule: { enabled: true },
+    schedule: { enabled: true, periods: [] },
   });
-  assert.equal(config.validateSettings(settings, ['deepseek']).some((problem) => problem.field === 'schedule.periods'), false);
+  assert.equal(config.validateSettings(on, ['deepseek']).some((problem) => problem.field === 'schedule.periods'), true);
+  const off = config.normalizeSettings({
+    model: { provider: 'deepseek', model: 'x' },
+    repo: { path: '/tmp/x' },
+    schedule: { enabled: false, periods: [] },
+  });
+  assert.equal(config.validateSettings(off, ['deepseek']).some((problem) => problem.field === 'schedule.periods'), false);
 });
 
 test('toCoreConfig 用本次运行的 period 覆盖 trending.since', () => {
