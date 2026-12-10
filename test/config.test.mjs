@@ -125,6 +125,24 @@ test('schedule.periods：缺省回退三榜，合法子集保留，乱序/重复
   assert.deepEqual(config.normalizeSettings({ schedule: { periods: [] } }).schedule.periods, []);
 });
 
+test('schedule.weekday：缺省默认周日、非法安全降级为默认、校验拦下显式越界', () => {
+  // 字段缺失 → 默认 7（周日）
+  assert.equal(config.normalizeSettings({}).schedule.weekday, 7);
+  // 合法 1–7 保留
+  assert.equal(config.normalizeSettings({ schedule: { weekday: 6 } }).schedule.weekday, 6);
+  // 非法值（0 / 8 / 非整数 / 字符串）安全降级为 7，避免落盘后在运行时崩溃
+  assert.equal(config.normalizeSettings({ schedule: { weekday: 0 } }).schedule.weekday, 7);
+  assert.equal(config.normalizeSettings({ schedule: { weekday: 8 } }).schedule.weekday, 7);
+  assert.equal(config.normalizeSettings({ schedule: { weekday: 3.5 } }).schedule.weekday, 7);
+  assert.equal(config.normalizeSettings({ schedule: { weekday: '6' } }).schedule.weekday, 7);
+  // 归入 scope 分区（榜单页保存 path）
+  assert.equal(config.sectionOfField('schedule.weekday'), 'scope');
+  // 校验层：手动构造 normalized 后若 weekday 越界仍能报（防御性）
+  const bad = config.normalizeSettings({});
+  bad.schedule.weekday = 9;
+  assert.equal(config.validateSettings(bad, ['deepseek']).some((p) => p.field === 'schedule.weekday'), true);
+});
+
 test('校验：调度开启但周期为空报错；关闭时不报', () => {
   const on = config.normalizeSettings({
     model: { provider: 'deepseek', model: 'x' },

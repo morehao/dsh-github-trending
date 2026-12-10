@@ -89,6 +89,12 @@ export interface RunRequestOptions {
   period?: Period;
   /** 强制重跑：忽略摘要缓存、重新生成（核心 `run --force`）；仅手动/工具触发，调度永不设置。 */
   force?: boolean;
+  /**
+   * 定时运行确认的 slot 时刻（ISO）与业务期键：仅 `trigger==='schedule'` 且由调度传入时，
+   * 成功后据此单调推进 `state.confirmedThrough[period]`。手动/工具/批量不透传。
+   */
+  slotAt?: string;
+  periodKey?: string;
   trigger: 'manual' | 'schedule' | 'tool';
 }
 
@@ -212,6 +218,11 @@ export class Runner {
     return this.active === undefined ? undefined : { id: this.active.id, startedAt: this.active.startedAt };
   }
 
+  /** 是否已有运行占锁：单跑（active）或批量（batching）。调度据此判 busy，不猜私有字段。 */
+  get busy(): boolean {
+    return this.active !== undefined || this.batching;
+  }
+
   cancel(): boolean {
     if (this.active === undefined) return false;
     this.active.controller.abort();
@@ -239,6 +250,12 @@ export class Runner {
     const dryRun = options.dryRun === true;
     const date = options.date !== undefined && options.date !== '' ? options.date : runDate(settings);
     const period: Period = options.period ?? settings.trending.since;
+
+    // 补跑隔离：定时运行若按历史日期归档（catch-up，date ≠ 今天），只跑榜单相关 stage
+    //（trending+digest），不让历史日期流进 releases stage（核心 releasewatch 用 --date 算周）。
+    // 同日定时运行维持原行为（跑全部已启用 stage，含订阅合并）。
+    const isHistoricalCatchUp = options.trigger === 'schedule' && date !== runDate(settings);
+    const stages = isHistoricalCatchUp ? ['trending', 'digest'] : undefined;
 
     const id = newRunId();
     const controller = new AbortController();
@@ -295,6 +312,7 @@ export class Runner {
         date,
         period,
         dryRun,
+        ...(stages === undefined ? {} : { stages }),
         trigger: options.trigger === 'schedule' ? 'schedule' : 'manual',
         resolvedOutputLanguage: this.resolveOutputLanguage(settings).language,
         ...(effectiveForce ? { force: true } : {}),
@@ -322,7 +340,7 @@ export class Runner {
       // 预览直接来自 RunResult.digest（ipc v3）：不再读用户仓库，合并后切 base / 删分支都不影响。
       const preview = this.capturePreview({ id, outcome, secrets: [apiKey, ...model.fallbackApiKeys, github.token] });
       if (preview !== undefined) summary.preview = preview;
-      this.record(summary, settings);
+      this.record(summary, settings, options);
       return summary;
     } catch (error) {
       const cancelled = controller.signal.aborted || (error instanceof IpcError && error.code === 'CORE_CANCELLED');
@@ -955,7 +973,7 @@ export class Runner {
   }
 
   /** 写历史与状态；同一天的 skipped 运行不覆盖 lastDigest。 */
-  private record(summary: RunSummary, settings: Settings): void {
+  private record(summary: RunSummary, settings: Settings, slotContext?: { trigger: 'manual' | 'schedule' | 'tool'; slotAt?: string; periodKey?: string }): void {
     const store = this.deps.store;
     const record: RunRecord = {
       id: summary.id,
@@ -998,10 +1016,30 @@ export class Runner {
     // 它表示「最近一次尝试」，不是去重键。
     const delivered = summary.ok && summary.dryRun !== true;
     if (delivered && summary.period !== undefined) periodSuccess[summary.period] = record.at;
+    // 定时榜单去重水位：仅「定时 + 已投递(含无变更跳过) + 非 dryRun + 有 slot 期键」时，
+    // 单调推进 confirmedThrough[period] = max(旧, 本期键)。从 record() 刚读的最新 state 合并，
+    // 避免整张 map 覆盖并发字段；失败/手动/工具/dryRun 都不写。
+    const confirmSchedule =
+      slotContext !== undefined &&
+      slotContext.trigger === 'schedule' &&
+      delivered &&
+      slotContext.periodKey !== undefined &&
+      slotContext.slotAt !== undefined &&
+      summary.period !== undefined;
+    let confirmedThrough = state.confirmedThrough;
+    let confirmedAt = state.confirmedAt;
+    if (confirmSchedule) {
+      const period = summary.period as Period;
+      const prevThrough = state.confirmedThrough?.[period];
+      const nextThrough = prevThrough !== undefined && prevThrough >= (slotContext.periodKey as string) ? prevThrough : (slotContext.periodKey as string);
+      confirmedThrough = { ...(state.confirmedThrough ?? {}), [period]: nextThrough };
+      confirmedAt = { ...(state.confirmedAt ?? {}), [period]: slotContext.slotAt };
+    }
     const next: Parameters<Store['recordRun']>[1] = {
       lastRunAt: record.at,
       ...(delivered ? { lastSuccessAt: record.at } : {}),
       ...(delivered && summary.period !== undefined ? { periodSuccess } : {}),
+      ...(confirmSchedule ? { confirmedThrough, confirmedAt } : {}),
       ...(summary.ok && summary.prUrl !== undefined
         ? { pendingPr: { url: summary.prUrl, createdAt: record.at, ...(summary.date === undefined ? {} : { date: summary.date }) } }
         : {}),

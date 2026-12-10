@@ -78,7 +78,8 @@
 | `releases.schedule.enabled` / `weekday` / `time` / `timezone` | `true` / `1` / `08:00:00` / `Asia/Shanghai` | 每周订阅行程（插件自己的 tick；`weekday` 为 ISO 1=周一…7=周日）；**不写进核心 YAML** |
 | `output.dir` | `trending` | 仓库内相对目录 |
 | `schedule.enabled` / `time` / `timezone` | `true` / `08:30:00` / `Asia/Shanghai` | 插件自己的 60 s tick 驱动 |
-| `schedule.periods` | `daily,weekly,monthly` | 定时自动产出的周期，可在设置页勾选（至少一项）：日=每天、周=周日、月=月末触发；字段缺失（旧配置无该键）时回退三周期全产出；显式清空会在保存时报错 |
+| `schedule.weekday` | `7` | 周榜触发星期（ISO 1=周一…7=周日），默认周日；日榜/月榜不受影响 |
+| `schedule.periods` | `daily,weekly,monthly` | 定时自动产出的周期，可在设置页勾选（至少一项）：日=每天、周=`weekday`、月=月末触发；字段缺失（旧配置无该键）时回退三周期全产出；显式清空会在保存时报错 |
 | `corePath` | 空 | 等价于 `TRENDING_DIGEST_CORE`（仅开发/排障，界面不提供入口，用环境变量或直接改 `settings.json`；设了就完全不下载） |
 | `coreAutoDownload` | `true` | 缓存缺失时是否自动下载核心；关掉后只报 `CORE_NOT_DOWNLOADED`，由你在设置页点「下载核心」 |
 
@@ -166,7 +167,7 @@
 1. **结果信封**：核心 `run --config <path> --json` 输出契约 v2 `RunResult`（`ipcSchema=2`，可选 `branch/commit/prUrl/contentHash`）；插件只解析这一种形状，旧核心的 `runOutput` 不再兼容。
 2. **密钥传输**：POSIX 上配置经 **FIFO** 交给核心（文件系统里不出现明文）；Windows 无 FIFO，退化为 0600 临时文件并在读完后立即删除。
 3. **GitHub token** 经子进程环境变量传给核心（核心只认 `GITHUB_TOKEN`/`GH_TOKEN`）；不进 argv、不进配置、不进日志。
-4. **调度**用插件自己的 60 s tick（宿主 `schedule` 是会话本地提醒，覆盖不到无人值守场景）。按 `schedule.periods` 分别触发：日榜每天、周榜周日（ISO 周末）、月榜月末；去重键含周期与本地日期，同一周期当天只成功一次。
+4. **调度**用插件自己的 60 s tick（宿主 `schedule` 是会话本地提醒，覆盖不到无人值守场景）。按 `schedule.periods` 分别触发：日榜每天、周榜 `schedule.weekday`（默认周日）、月榜月末。**判定用业务期键高水位**：每周期取「最近一个已到点 slot」的期键（日=本地日、周=ISO 周、月=年月），与 `state.confirmedThrough` 比较，候选期键 ≤ 水位即跳过——因此错过当天、隔几天开机也能补**最近一期**，且同一期（同一天 / 同一 ISO 周 / 同一月）内改时刻或换星期**不会重复投递**。`state.enabledSince` 挡住启用前的历史期不追补。补跑按该期本地日期作为核心 `--date` 归档（内容为补跑时抓取的榜单，非历史快照），并只跑 `trending,digest` 阶段、不带发版订阅，避免历史日期污染订阅归档。
 5. **二进制改为下载**（2026-10-30 决策 B）：不再随包发 npm 平台分包。首次运行需要能访问 GitHub Release；断网环境请用 `TRENDING_DIGEST_CORE` 指向本地核心。插件要求核心 ≥ `0.12.0`（低于此判 `CORE_INCOMPATIBLE` 并给下载引导）；核心版本由 `package.json` 的 `dsh.core.version` 固定（用 `node scripts/set-core-version.mjs <x.y.z>` 写入）。
 6. **核心版本固定**：`package.json` 的 `dsh.core.version` 是首次运行下载哪个核心 Release 的唯一来源；下载失败会给出下载地址与错误码，不会退回旧内容。
 7. **预览副本是派生数据**：不是第二份真相；仓库里的 canonical 文件才是。它来自核心回传的 `RunResult.digest`，不是插件二次读取仓库。旧记录没有 `preview` 元数据，日报里只能看到对应的空状态；升级到 ipc v3 后重跑对应期数即可刷新（不承诺自动回填）。

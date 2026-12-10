@@ -256,6 +256,13 @@ async function dispatch(
   }
 
   if (method === 'POST' && pathname === '/config') {
+    const rawSchedule = (body.settings ?? body) as Record<string, unknown> | null | undefined;
+    const rawWeekday = (rawSchedule?.schedule as Record<string, unknown> | undefined)?.weekday;
+    // 显式非法的 weekday 必须在 normalize 前就在原始输入上拒绝：normalizeSettings 会把它
+    // 安全降为 7（保护磁盘读取不崩），但那会静默改写用户输入——这里提前报错，避免「存成 7 却不知道」。
+    const weekdayInvalid =
+      rawWeekday !== undefined &&
+      (typeof rawWeekday !== 'number' || !Number.isInteger(rawWeekday) || rawWeekday < 1 || rawWeekday > 7);
     const incoming = normalizeSettings(body.settings ?? body);
     const section =
       typeof body.section === 'string' && (SETTINGS_SECTIONS as readonly string[]).includes(body.section)
@@ -275,6 +282,10 @@ async function dispatch(
     // 宿主 provider 迁移/改名后，旧配置不会自动跟随——这正是「静默降级连跑数天」的入口。
     // 这里在保存时用 live 路由清单校验，缺失即报问题，避免把失效路由存进去。
     allProblems.push(...(await hostProviderProblems(next, llmServices(deps.get))));
+    // 显式非法 weekday（原始输入）归到 schedule.weekday，随本次提交的榜单分区（scope）返回。
+    if (weekdayInvalid) {
+      allProblems.push({ field: 'schedule.weekday', code: 'CONFIG_INVALID', message: '周榜触发日必须是 ISO 星期 1–7（1=周一，7=周日）' });
+    }
     // 分段保存只回本分区的问题：其它分区沿用已保存值，不该阻塞这次保存。
     const problems = section === undefined ? allProblems : allProblems.filter((problem) => sectionOfField(problem.field) === section);
     if (problems.length > 0) {

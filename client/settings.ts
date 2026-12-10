@@ -1036,6 +1036,15 @@ export function SettingsView(props: { t: Translate; store: StoreValue; onClose?:
         onChange: (next: string[]) => update((draftNext) => { draftNext.schedule.periods = next as Period[]; }),
       }),
     ),
+    draft.schedule.periods.includes('weekly') && h(
+      Row,
+      { label: t('schedule.weekday'), help: t('schedule.weekday.help') },
+      h(Select, {
+        value: String(draft.schedule.weekday ?? 7),
+        options: [1, 2, 3, 4, 5, 6, 7].map((weekday) => ({ value: String(weekday), label: t(`weekday.${weekday}`) })),
+        onChange: (value: string) => update((next) => { next.schedule.weekday = Math.round(Number(value) || 7); }),
+      }),
+    ),
     h('p', { className: 'dshgt-hint' }, t('schedule.periods.value')),
     h('p', { className: 'dshgt-hint' }, t('schedule.source')),
     h('h4', { className: 'dshgt-subhead' }, t('card.summarize.title')),
