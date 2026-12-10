@@ -286,8 +286,13 @@ export interface ScheduleSettings {
   time: string;
   timezone: string;
   /**
+   * 周榜触发星期：ISO 星期 1=周一 … 7=周日（与 `releases.schedule.weekday` 同约定）。
+   * 只影响周榜（`periods` 含 weekly 时）；日榜/月榜不受影响。默认 7=周日，与旧行为一致。
+   */
+  weekday: number;
+  /**
    * 定时自动产出的周期（插件侧调度概念，核心无此字段）。
-   * 每个周期按自己的节奏触发：日=每天、周=周日、月=月末。
+   * 每个周期按自己的节奏触发：日=每天、周=`weekday`、月=月末。
    * 现在固定为三周期全产出（`['daily','weekly','monthly']`），不再由用户勾选；
    * 保留该字段以兼容旧设置、并驱动调度与去重逻辑。
    */
@@ -415,7 +420,7 @@ export const DEFAULT_SETTINGS: Settings = {
     summaryMaxChars: 800,
   },
   output: { dir: 'trending' },
-  schedule: { enabled: true, time: '08:30:00', timezone: 'Asia/Shanghai', periods: ['daily', 'weekly', 'monthly'] },
+  schedule: { enabled: true, time: '08:30:00', timezone: 'Asia/Shanghai', weekday: 7, periods: ['daily', 'weekly', 'monthly'] },
   corePath: '',
   coreAutoDownload: true,
   outputLanguage: '',
@@ -738,6 +743,16 @@ export function normalizeSettings(input: unknown): Settings {
       enabled: bool(schedule.enabled, DEFAULT_SETTINGS.schedule.enabled),
       time: str(schedule.time, DEFAULT_SETTINGS.schedule.time),
       timezone: str(schedule.timezone, DEFAULT_SETTINGS.schedule.timezone),
+      // 只认 1–7 的整数；缺失或非法一律安全降为默认 7（磁盘读取只 normalize 不 validate，
+      // 非法值落盘后若保留会在运行时崩溃）。「显式非法」的拒绝由 /config 路由在 normalize
+      // 前对原始输入判定，避免静默改写用户输入。
+      weekday:
+        typeof schedule.weekday === 'number' &&
+        Number.isInteger(schedule.weekday) &&
+        schedule.weekday >= 1 &&
+        schedule.weekday <= 7
+          ? schedule.weekday
+          : DEFAULT_SETTINGS.schedule.weekday,
       periods: periodList(schedule.periods, DEFAULT_SETTINGS.schedule.periods),
     },
     corePath: str(raw.corePath, DEFAULT_SETTINGS.corePath).trim(),
@@ -970,6 +985,9 @@ export function validateSettings(settings: Settings, providers: readonly string[
   }
   if (!isValidTimezone(schedule.timezone)) {
     problems.push({ field: 'schedule.timezone', code: 'CONFIG_INVALID', message: '时区必须是 IANA 名称（如 Asia/Shanghai）' });
+  }
+  if (!Number.isInteger(schedule.weekday) || schedule.weekday < 1 || schedule.weekday > 7) {
+    problems.push({ field: 'schedule.weekday', code: 'CONFIG_INVALID', message: '周榜触发日必须是 ISO 星期 1–7（1=周一，7=周日）' });
   }
   // 周期至少保留一项：设置页可以只勾周榜/月榜，但不能一个都不勾（否则调度永远不触发）。
   if (schedule.enabled && schedule.periods.length === 0) {

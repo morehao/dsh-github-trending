@@ -60,6 +60,15 @@ import { readFileSync as readStdinSync } from 'node:fs';
 const argv = process.argv.slice(2);
 const command = argv[0];
 
+/** 取 `--flag value` 的 value；缺省返回 '(none)'。用于 FAKE_ECHO_ARGS 断言 argv 透传。 */
+function argValue(flag) {
+  const i = argv.indexOf(flag);
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : '(none)';
+}
+function argEchoWarnings() {
+  return [`stages=${argValue('--stages')}`, `date=${argValue('--date')}`];
+}
+
 // 契约 RunResult 的 contentHash 必须匹配 ^sha256:[0-9a-f]{64}$；用两串固定值区分
 // 「配置里带密钥」与「不带密钥」两种路径。
 const HASH_WITH_KEY = `sha256:${'a'.repeat(64)}`;
@@ -326,6 +335,7 @@ if (command === 'run') {
       warnings: [
         ...(process.env.FAKE_ECHO_TRIGGER === '1' ? [`trigger=${process.env.TRENDRADAR_TRIGGER ?? ''}`] : []),
         ...(process.env.FAKE_FORCE_ECHO === '1' ? [`force=${argv.includes('--force') ? '1' : '0'}`] : []),
+        ...(process.env.FAKE_ECHO_ARGS === '1' ? argEchoWarnings() : []),
         ...(process.env.FAKE_ECHO_LANGUAGE === '1' ? [`outputLanguage=${outputLanguage || '(empty)'}`] : []),
       ],
     }) + '\n',

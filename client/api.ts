@@ -369,7 +369,7 @@ export interface SettingsShape {
    */
   notify?: NotifySettingsShape;
   output: { dir: string };
-  schedule: { enabled: boolean; time: string; timezone: string; periods: Period[] };
+  schedule: { enabled: boolean; time: string; timezone: string; weekday?: number; periods: Period[] };
   corePath: string;
   /** 摘要输出语言；`''` = 跟随宿主（宿主 locale → 中英外回落 zh）。缺省按 '' 处理。 */
   outputLanguage?: string;
@@ -397,6 +397,7 @@ export interface StatePayload {
     enabled: boolean;
     time: string;
     timezone: string;
+    weekday?: number;
     periods: Period[];
     nextRunAt?: string;
     lastRunDate?: string;

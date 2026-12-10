@@ -877,3 +877,31 @@ test('P0：dryRun 时模型全挂也不拦截（仅告警）', async () => {
   // dryRun 仍走假核心并成功，不被模型预检拦住
   assert.equal(summary.dryRun, true);
 });
+
+test('定时运行带 slot 期键：成功后单调推进 confirmedThrough；手动运行不写', async () => {
+  const { runner, store } = makeRunner();
+  const before = store.readState().confirmedThrough;
+  assert.equal(before, undefined);
+  // 定时运行 + periodKey → 写 confirmedThrough
+  const s1 = await runner.run({ trigger: 'schedule', period: 'weekly', date: '2026-10-25', slotAt: '2026-10-25T00:30:00.000Z', periodKey: '2026-W43' });
+  assert.equal(s1.ok, true);
+  let st = store.readState();
+  assert.equal(st.confirmedThrough.weekly, '2026-W43');
+  assert.equal(st.confirmedAt.weekly, '2026-10-25T00:30:00.000Z');
+  // 回退候选：期键更旧，不覆盖高水位
+  await runner.run({ trigger: 'schedule', period: 'weekly', date: '2026-10-18', slotAt: '2026-10-18T00:30:00.000Z', periodKey: '2026-W42' });
+  assert.equal(store.readState().confirmedThrough.weekly, '2026-W43');
+  // 手动运行即便带 periodKey 也不写
+  await runner.run({ trigger: 'manual', period: 'daily', date: '2026-10-30', periodKey: '2026-10-30' });
+  assert.equal(store.readState().confirmedThrough.daily, undefined);
+});
+
+test('补跑隔离：定时历史日期只带 --stages trending,digest，普通日期不带', async () => {
+  const { runner } = makeRunner({ scenario: { FAKE_ECHO_ARGS: '1' } });
+  const hist = await runner.run({ trigger: 'schedule', period: 'weekly', date: '2026-10-25', slotAt: '2026-10-25T00:30:00.000Z', periodKey: '2026-W43' });
+  assert.ok(hist.warnings.includes('stages=trending,digest'), JSON.stringify(hist.warnings));
+  assert.ok(hist.warnings.includes('date=2026-10-25'), JSON.stringify(hist.warnings));
+  // 手动运行（含历史日期）不做隔离，保持原行为
+  const manual = await runner.run({ trigger: 'manual', date: '2026-10-25' });
+  assert.ok(manual.warnings.includes('stages=(none)'), JSON.stringify(manual.warnings));
+});

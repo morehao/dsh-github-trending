@@ -157,8 +157,21 @@ export interface PluginState {
   lastRunAt?: string;
   /** 最近一次成功（ok=true，含 skipped，不含 dry-run）的运行时间；调度判重与工具读它。 */
   lastSuccessAt?: string;
-  /** 各周期最近一次成功投递（不含 dry-run）的 ISO 时间；调度按「周期 + 本地日期」判重。 */
+  /** 各周期最近一次成功投递（不含 dry-run）的 ISO 时间；历史展示用，不再作为定时去重依据。 */
   periodSuccess?: Partial<Record<Period, string>>;
+  /**
+   * 各业务周期已确认到的最近期键高水位（单调前进，永不清空）：
+   * daily=`YYYY-MM-DD`（本地日）、weekly=ISO 周（如 `2026-W44`）、monthly=`YYYY-MM`。
+   * 定时运行成功后推进；调度用它判「同一期是否已产出」，候选期键 ≤ 此值一律跳过。
+   */
+  confirmedThrough?: Partial<Record<Period, string>>;
+  /** 各周期 `confirmedThrough` 水位对应的 slot 时刻（ISO）；审计/展示，不参与判定。 */
+  confirmedAt?: Partial<Record<Period, string>>;
+  /**
+   * 各周期启用下界（ISO 时刻）：slot 早于它则该期不补。仅在「周期新进入启用集合 / 首装 /
+   * 重新启用」时设为当时刻；改 time/weekday/timezone 不动它。
+   */
+  enabledSince?: Partial<Record<Period, string>>;
   lastDigest?: DigestIdentity;
   lastResult?: RunRecord;
   pendingPr?: PendingPr;

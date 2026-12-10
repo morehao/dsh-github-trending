@@ -7,7 +7,10 @@
  * 按 IANA 时区判当日、6 h 内补跑、同日不重复。
  *
  * 两条**互相独立**的行程共用同一个 tick：
- *   - 榜单（`schedule.*`）：按日/周/月周期产出，去重键是「周期 + 本地日期」；
+ *   - 榜单（`schedule.*`）：按日/周/月周期产出。判定用「**业务期键高水位**」：
+ *     每周期算出「最近一个已到点 slot」的期键（日=本地日、周=ISO 周、月=年月），
+ *     与 `state.confirmedThrough` 比对，候选期键 ≤ 水位即跳过——因此错过几天开机也能补
+ *     最近一期，且同一期内改时刻/换星期不会重复投递。`state.enabledSince` 挡住启用前的历史期。
  *   - 发版订阅（`releases.schedule.*`）：每周一次只跑 `--stages releases`，
  *     去重键是 ISO 周（`2026-W44`）。两者都可以单独关闭。
  *
@@ -21,7 +24,9 @@ export interface ScheduleConfig {
   enabled: boolean;
   time: string;
   timezone: string;
-  /** 自动产出的周期；每个周期只在「它自己的触发日」跑（日=每天、周=周日、月=月末）。 */
+  /** 周榜触发星期（ISO 1=周一 … 7=周日）；日/月榜不受影响。 */
+  weekday: number;
+  /** 自动产出的周期；每个周期只在「它自己的触发日」跑（日=每天、周=`weekday`、月=月末）。 */
   periods: Period[];
 }
 
@@ -29,13 +34,14 @@ export interface ScheduleConfig {
 export type ReleaseScheduleConfig = ReleaseScheduleSettings;
 
 const MINUTE = 60_000;
-const CATCH_UP_MINUTES = 6 * 60;
 /** 发版行程的补跑窗口：超过 6 h 就放弃本周（下一周那次会同时覆盖两周的内容）。 */
 export const RELEASE_CATCH_UP_MINUTES = 6 * 60;
-/** 同一天失败后最多再试几次（含首次）。 */
-const MAX_ATTEMPTS_PER_DAY = 2;
+/** 同一 slot 失败后最多再试几次（含首次）。榜单换 slot 即重置计数。 */
+const MAX_ATTEMPTS_PER_SLOT = 2;
 /** 两次尝试之间的最小间隔，避免失败风暴烧模型。 */
 const RETRY_GAP_MS = 5 * MINUTE;
+/** 单个 slot 的调度结果标识（用于 tick 返回值合并与成功/失败区分）。 */
+export type SlotJob = { period: Period; localDate: string; slotAt: string; periodKey: string };
 
 interface ZonedParts {
   year: number;
@@ -93,6 +99,50 @@ export function zonedTimeToUtc(
   return new Date(guess - offsetMs(first, timezone));
 }
 
+/**
+ * 严格墙钟 → UTC（榜单专用；发版仍用上面那个宽松版）。
+ *
+ * DST 边缘 `zonedTimeToUtc` 会有两类问题：春进时「缺失的墙钟」被映射成错误的墙上时间
+ *（如纽约 03-08 02:30 落到当地 01:30）；秋回时「重复的墙钟」可能取到第二次。
+ * 这里枚举「用 before/after 两个偏移反推」得到的候选 UTC，**回投**（formatter 反算墙钟）
+ * 只保留与原值完全一致的解：
+ *   - 无解 = 缺失墙钟（返回 undefined，调用方顺延到相邻触发日）；
+ *   - 两解 = 重复墙钟，取**较早的 UTC**（第一次）。
+ * 秒级精度；与 `parseClock` 的秒对齐。
+ */
+export function strictZonedTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timezone: string,
+): Date | undefined {
+  const guess = Date.UTC(year, month - 1, day, hour, minute, second);
+  const candidates = new Set<number>();
+  for (const probeMs of [guess, guess - 86_400_000, guess + 86_400_000]) {
+    const offset = offsetMs(new Date(probeMs), timezone);
+    candidates.add(guess - offset);
+  }
+  const valid: number[] = [];
+  for (const ms of candidates) {
+    const back = partsOf(new Date(ms), timezone);
+    if (
+      back.year === year &&
+      back.month === month &&
+      back.day === day &&
+      back.hour === hour &&
+      back.minute === minute &&
+      back.second === second
+    ) {
+      valid.push(ms);
+    }
+  }
+  if (valid.length === 0) return undefined;
+  return new Date(Math.min(...valid));
+}
+
 export function parseClock(time: string): { hour: number; minute: number; second: number } {
   const match = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(time.trim());
   if (match === null) throw new Error(`非法时间：${time}`);
@@ -126,16 +176,6 @@ export function nextOccurrence(now: Date, schedule: ScheduleConfig): Date {
     second,
     schedule.timezone,
   );
-}
-
-/** 今天这一次是否已过点且在补跑窗口内。 */
-export function isDue(now: Date, schedule: ScheduleConfig): boolean {
-  const { hour, minute } = parseClock(schedule.time);
-  const parts = partsOf(now, schedule.timezone);
-  const nowMinutes = parts.hour * 60 + parts.minute;
-  const targetMinutes = hour * 60 + minute;
-  const late = nowMinutes - targetMinutes;
-  return late >= 0 && late <= CATCH_UP_MINUTES;
 }
 
 /**
@@ -208,23 +248,31 @@ export function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
+/** ISO 星期（1=周一 … 7=周日）→ 该周期的期键。 */
+export function periodKeyOf(period: Period, year: number, month: number, day: number): string {
+  if (period === 'weekly') return isoWeekOf(year, month, day);
+  if (period === 'monthly') return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
 /** 纯日历判断（不涉及时区投影）：该 (年,月,日) 是否是该周期的结算日。 */
-function isPeriodTriggerDate(period: Period, year: number, month: number, day: number): boolean {
+function isPeriodTriggerDate(period: Period, weekday: number, year: number, month: number, day: number): boolean {
   if (period === 'weekly') {
-    // 周日 = 一周终点（ISO 周从周一开始）。
-    return new Date(Date.UTC(year, month - 1, day)).getUTCDay() === 0;
+    // ISO 星期：1=周一 … 7=周日。用户配的 `weekday` 直接比。
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    return (dow === 0 ? 7 : dow) === weekday;
   }
   if (period === 'monthly') return day === daysInMonth(year, month);
   return true; // daily：每天都是结算日
 }
 
 /** 该时刻是否落在某个周期的结算日（按 timezone 的本地日历）。 */
-export function isPeriodTriggerDay(period: Period, now: Date, timezone: string): boolean {
+export function isPeriodTriggerDay(period: Period, now: Date, timezone: string, weekday: number = 7): boolean {
   const parts = partsOf(now, timezone);
-  return isPeriodTriggerDate(period, parts.year, parts.month, parts.day);
+  return isPeriodTriggerDate(period, weekday, parts.year, parts.month, parts.day);
 }
 
-/** 某周期下一次触发时刻（触发日的墙钟 time，严格晚于 now）。 */
+/** 某周期下一次触发时刻（触发日的墙钟 time，严格晚于 now；DST 缺失墙钟顺延到相邻触发日）。 */
 export function nextOccurrenceFor(period: Period, now: Date, schedule: ScheduleConfig): Date {
   const { hour, minute, second } = parseClock(schedule.time);
   const today = partsOf(now, schedule.timezone);
@@ -234,21 +282,81 @@ export function nextOccurrenceFor(period: Period, now: Date, schedule: ScheduleC
     const year = d.getUTCFullYear();
     const month = d.getUTCMonth() + 1;
     const day = d.getUTCDate();
-    if (!isPeriodTriggerDate(period, year, month, day)) continue;
-    const candidate = zonedTimeToUtc(year, month, day, hour, minute, second, schedule.timezone);
+    if (!isPeriodTriggerDate(period, schedule.weekday, year, month, day)) continue;
+    const candidate = strictZonedTimeToUtc(year, month, day, hour, minute, second, schedule.timezone);
+    if (candidate === undefined) continue; // DST 缺失墙钟：该触发日无有效时刻，顺延下一个触发日
     if (candidate.getTime() > now.getTime()) return candidate;
   }
   // 理论不可达（daily 最迟一天内命中）；兜底顺延到下一次日常时刻。
   return nextOccurrence(now, schedule);
 }
 
+export interface PeriodSlot {
+  /** slot 的实际 UTC 时刻。 */
+  slotAt: Date;
+  /** slot 的本地日期串（YYYY-MM-DD）——作为核心 `--date` 传入，让补跑按该期归档。 */
+  localDate: string;
+  /** slot 的业务期键（daily=本地日 / weekly=ISO周 / monthly=YYYY-MM）。 */
+  periodKey: string;
+}
+
+/**
+ * 某周期「不晚于 now 的最近一个已到点 slot」。
+ *
+ * 往回最多看一个周期长度（daily 2 天、weekly 15 天、monthly ~62 天）找最近的有效触发日：
+ * 在该日的墙钟 time ≤ now 时即为最近 slot；DST 缺失墙钟的触发日跳过、继续向更早看。
+ * `enabledSinceMs` 给出启用下界（毫秒）：候选 slot 所属**期键**早于启用当刻所属期键时不再回溯
+ * （返回 undefined），避免为「启用前已完成的历史期」硬造补跑候选；但**当前期**（启用当天/当周/
+ * 当月）的 slot 即使已过点也允许补一次——这是「错过补最近一期」的应有之义。
+ */
+export function lastSlotFor(period: Period, now: Date, schedule: ScheduleConfig, enabledSinceMs?: number): PeriodSlot | undefined {
+  const { hour, minute, second } = parseClock(schedule.time);
+  const parts = partsOf(now, schedule.timezone);
+  const todayStart = Date.UTC(parts.year, parts.month - 1, parts.day);
+  // 启用当刻所属期键：候选期键 < 它即视为启用前的历史期，跳过。
+  const sinceKey =
+    enabledSinceMs === undefined
+      ? undefined
+      : ((): string => {
+          const sp = partsOf(new Date(enabledSinceMs), schedule.timezone);
+          return periodKeyOf(period, sp.year, sp.month, sp.day);
+        })();
+  const maxLookback = period === 'daily' ? 3 : period === 'weekly' ? 16 : 63;
+  for (let i = 0; i <= maxLookback; i += 1) {
+    const d = new Date(todayStart - i * 86_400_000);
+    const year = d.getUTCFullYear();
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    if (!isPeriodTriggerDate(period, schedule.weekday, year, month, day)) continue;
+    const candidate = strictZonedTimeToUtc(year, month, day, hour, minute, second, schedule.timezone);
+    if (candidate === undefined) continue; // DST 缺失墙钟触发日：无此 slot，继续向早看
+    if (candidate.getTime() > now.getTime()) continue; // 该触发日尚未到点，继续向早看
+    const key = periodKeyOf(period, year, month, day);
+    if (sinceKey !== undefined && key < sinceKey) return undefined; // 启用前的历史期：不补
+    return {
+      slotAt: candidate,
+      localDate: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+      periodKey: key,
+    };
+  }
+  return undefined;
+}
+
 export interface SchedulerDeps {
   store: Store;
-  run: (trigger: 'schedule', period: Period) => Promise<unknown>;
+  /**
+   * 跑一个 slot 的榜单产出。`job.localDate` 作为核心 `--date`（补跑按该期归档）；
+   * 返回结果区分 成功投递 / 无变更跳过 / 失败，供调度判定是否算「ran」与推进水位。
+   * `confirmedThrough` 由 Runner 在提交点写（state 唯一写者），调度不直接写。
+   */
+  run: (job: SlotJob) => Promise<{ kind: 'delivered' | 'skipped' | 'failed'; summary?: unknown }>;
   /** 每周发版行程：与榜单 `run` 共享 Runner 的单跑锁（Runner 自己会拒绝并发）。 */
   runReleases: (trigger: 'schedule') => Promise<unknown>;
+  /** 是否已有运行占锁（active 或 batching）。 */
   isRunning: () => boolean;
   getTimer: () => { interval?: (fn: () => void, ms: number) => unknown; timeout?: (fn: () => void, ms: number) => unknown } | undefined;
+  /** 注入时钟（测试可控）；缺省 `() => new Date()`。 */
+  clock?: () => Date;
   onError?: (error: unknown) => void;
 }
 
@@ -256,8 +364,8 @@ export class Scheduler {
   private readonly deps: SchedulerDeps;
   private timerHandle: unknown;
   private stopped = false;
-  /** 当天已尝试次数与时间；只在内存里，进程重启后重新计数。 */
-  private readonly attempts = new Map<string, { count: number; lastAt: number }>();
+  /** 每周期当前 slot 的尝试计数；换 slot 即整格替换（不扫全表）。只在内存，重启后重新计数。 */
+  private readonly attempts = new Map<Period, { slotAt: string; count: number; lastAt: number }>();
   /** 发版行程的尝试计数（键 = ISO 周 + 本地日期）；理由同榜单：失败不能每分钟重试。 */
   private readonly releaseAttempts = new Map<string, { count: number; lastAt: number }>();
 
@@ -265,8 +373,46 @@ export class Scheduler {
     this.deps = deps;
   }
 
+  private now(): Date {
+    return this.deps.clock !== undefined ? this.deps.clock() : new Date();
+  }
+
+  /**
+   * 校准 `state.enabledSince`：给「当前启用但尚无启用下界」的周期补一个「现在」，
+   * 从而挡住启用前的历史期不被追补。首装、升级迁移（旧 state 无该字段）、重新启用、
+   * 新增周期都靠它。
+   *
+   * 只前进不后退：已有 `enabledSince` 的周期保持原值（改 time/weekday/timezone 不刷新下界，
+   * 期键高水位负责不重复）。`confirmedThrough` 完全不动。
+   *
+   * 幂等：可在启动 / 每次配置保存后调用。
+   */
+  reconcileEnabledSince(now: Date = this.now()): void {
+    const schedule = this.readSchedule();
+    const state = this.deps.store.readState();
+    const active = schedule.enabled
+      ? schedule.periods.length > 0
+        ? schedule.periods
+        : (PERIODS as readonly Period[] as Period[])
+      : [];
+    const enabledSince: Partial<Record<Period, string>> = { ...(state.enabledSince ?? {}) };
+    let changed = false;
+    for (const period of active) {
+      if (enabledSince[period] === undefined) {
+        enabledSince[period] = now.toISOString();
+        changed = true;
+      }
+    }
+    if (changed) this.deps.store.writeState({ ...state, enabledSince });
+  }
+
   start(): void {
     this.stopped = false;
+    try {
+      this.reconcileEnabledSince(); // 启动即建立启用下界（首装/迁移）
+    } catch (error) {
+      this.deps.onError?.(error);
+    }
     const timer = this.deps.getTimer();
     const tick = (): void => {
       void this.tick();
@@ -293,51 +439,66 @@ export class Scheduler {
   /**
    * 公开给测试：判断此刻是否该跑，并按需触发。
    *
-   * 每个 tick 都**同时**评估榜单与发版两条行程（interval 已经是 60 s）。返回值合并规则
-   * 保证老调用方不受影响：真的跑了 → `ran`；否则有人占着锁 → `busy`；再否则只要有
-   * 一条行程是禁用状态就沿用旧的 `disabled`；都没有 → `skipped`。
+   * 榜单与发版两条行程**各自 try/catch**：一条算 slot / 写 state 抛错不会阻断另一条。
+   * 返回值合并规则保证老调用方不受影响：真的跑了 → `ran`；否则有人占着锁 → `busy`；
+   * 再否则只要有一条行程是禁用状态就沿用旧的 `disabled`；都没有 → `skipped`。
+   * 两条行程仍共享 Runner 单跑锁，不并行。
    */
-  async tick(now: Date = new Date()): Promise<'skipped' | 'ran' | 'disabled' | 'busy'> {
+  async tick(now: Date = this.now()): Promise<'skipped' | 'ran' | 'disabled' | 'busy'> {
     if (this.stopped) return 'skipped';
-    const digest = await this.tickDigest(now);
-    const releases = await this.tickReleases(now);
+    let digest: 'skipped' | 'ran' | 'disabled' | 'busy' = 'skipped';
+    try {
+      digest = await this.tickDigest(now);
+    } catch (error) {
+      this.deps.onError?.(error);
+    }
+    let releases: 'skipped' | 'ran' | 'disabled' | 'busy' = 'skipped';
+    try {
+      releases = await this.tickReleases(now);
+    } catch (error) {
+      this.deps.onError?.(error);
+    }
     if (digest === 'ran' || releases === 'ran') return 'ran';
     if (digest === 'busy' || releases === 'busy') return 'busy';
     if (digest === 'disabled' || releases === 'disabled') return 'disabled';
     return 'skipped';
   }
 
-  /** 榜单行程（原 tick 的逻辑，不改）。 */
+  /** 榜单行程。 */
   private async tickDigest(now: Date): Promise<'skipped' | 'ran' | 'disabled' | 'busy'> {
     const schedule = this.readSchedule();
     if (!schedule.enabled) return 'disabled';
-    if (!isDue(now, schedule)) return 'skipped';
-    const today = zonedDateString(now, schedule.timezone);
-    // 只保留今日的尝试计数；跨日的旧键清掉，避免无限增长。
-    for (const key of this.attempts.keys()) {
-      if (!key.endsWith(`:${today}`)) this.attempts.delete(key);
-    }
+    // 先补齐启用下界（首装/迁移/新增/重启用），再算 slot。幂等。
+    this.reconcileEnabledSince(now);
     const periods = schedule.periods.length > 0 ? schedule.periods : (PERIODS as readonly Period[] as Period[]);
     let ran = false;
     for (const period of periods) {
-      if (!isPeriodTriggerDay(period, now, schedule.timezone)) continue;
+      // 每个 period 前重取时钟与最新 state（前一周期若跑了很久，时间/已确认水位都可能变）。
+      // 有注入 clock 时用真实时钟推进；否则沿用 tick 传入的 now（保证测试注入的 now 一致）。
+      const now2 = this.deps.clock !== undefined ? this.now() : now;
       const state = this.deps.store.readState();
-      // 只有「成功」（含无变更跳过）才锁「该周期 + 当天」：网络抖动不该丢整天，
-      // 但失败也不能无限重试。去重键含 period，切换/新增周期不会被旧成功挡住。
-      if (this.succeededToday(state, period, today, schedule.timezone)) continue;
-      const key = `${period}:${today}`;
-      const attempt = this.attempts.get(key);
-      if (attempt !== undefined) {
-        if (attempt.count >= MAX_ATTEMPTS_PER_DAY) continue;
-        if (now.getTime() - attempt.lastAt < RETRY_GAP_MS) continue;
+      const sinceMs = state.enabledSince?.[period] !== undefined ? Date.parse(state.enabledSince[period] as string) : undefined;
+      const slot = lastSlotFor(period, now2, schedule, sinceMs);
+      if (slot === undefined) continue;
+      const slotIso = slot.slotAt.toISOString();
+      // 单调高水位：候选期键 ≤ 已确认水位即跳过（回退/重复都不重跑）。
+      const through = state.confirmedThrough?.[period];
+      if (through !== undefined && slot.periodKey <= through) continue;
+      // 同一 slot 的进程内限流。
+      const attempt = this.attempts.get(period);
+      if (attempt !== undefined && attempt.slotAt === slotIso) {
+        if (attempt.count >= MAX_ATTEMPTS_PER_SLOT) continue;
+        if (now2.getTime() - attempt.lastAt < RETRY_GAP_MS) continue;
       }
-      if (this.deps.isRunning()) return 'busy';
-      this.attempts.set(key, { count: (attempt?.count ?? 0) + 1, lastAt: now.getTime() });
+      if (this.deps.isRunning()) return 'busy'; // 不消耗额度
+      const sameSlot = attempt !== undefined && attempt.slotAt === slotIso;
+      this.attempts.set(period, { slotAt: slotIso, count: sameSlot ? (attempt?.count ?? 0) + 1 : 1, lastAt: now2.getTime() });
       try {
-        await this.deps.run('schedule', period);
-        ran = true;
+        const res = await this.deps.run({ period, localDate: slot.localDate, slotAt: slotIso, periodKey: slot.periodKey });
+        if (res.kind === 'delivered' || res.kind === 'skipped') ran = true;
+        else this.deps.onError?.(res.summary ?? new Error(`榜单运行失败：${period} ${slotIso}`));
       } catch (error) {
-        this.deps.onError?.(error);
+        this.deps.onError?.(error); // 单周期失败不阻断后续周期
       }
     }
     return ran ? 'ran' : 'skipped';
@@ -373,7 +534,7 @@ export class Scheduler {
     }
     const attempt = this.releaseAttempts.get(key);
     if (attempt !== undefined) {
-      if (attempt.count >= MAX_ATTEMPTS_PER_DAY) return 'skipped';
+      if (attempt.count >= MAX_ATTEMPTS_PER_SLOT) return 'skipped';
       if (now.getTime() - attempt.lastAt < RETRY_GAP_MS) return 'skipped';
     }
     if (this.deps.isRunning()) return 'busy';
@@ -387,23 +548,13 @@ export class Scheduler {
     }
   }
 
-  /** 该周期今天是否已经成功过（含无变更跳过）。 */
-  private succeededToday(state: PluginState, period: Period, today: string, timezone: string): boolean {
-    const stamp = state.periodSuccess?.[period];
-    if (stamp !== undefined && zonedDateString(new Date(stamp), timezone) === today) return true;
-    // 向后兼容：旧 state 只有全局 lastSuccessAt，按 daily 视为当日已成功。
-    if (period === 'daily' && state.lastSuccessAt !== undefined && zonedDateString(new Date(state.lastSuccessAt), timezone) === today) {
-      return true;
-    }
-    return false;
-  }
-
   private readSchedule(): ScheduleConfig {
     const settings = this.deps.store.readSettings();
     return {
       enabled: settings.schedule.enabled,
       time: settings.schedule.time,
       timezone: settings.schedule.timezone,
+      weekday: settings.schedule.weekday,
       periods: settings.schedule.periods,
     };
   }
@@ -420,12 +571,11 @@ export class Scheduler {
   }
 
   /** 下一次运行（取所有已启用周期里最近的一次；禁用时为 undefined）。 */
-  next(): Date | undefined {
+  next(now: Date = this.now()): Date | undefined {
     const schedule = this.readSchedule();
     if (!schedule.enabled) return undefined;
     const periods = schedule.periods.length > 0 ? schedule.periods : (PERIODS as readonly Period[] as Period[]);
     try {
-      const now = new Date();
       let earliest: Date | undefined;
       for (const period of periods) {
         const occurrence = nextOccurrenceFor(period, now, schedule);
@@ -438,7 +588,7 @@ export class Scheduler {
   }
 
   /** 下一次发版运行（禁用/非法时为 undefined）。 */
-  nextRelease(now: Date = new Date()): Date | undefined {
+  nextRelease(now: Date = this.now()): Date | undefined {
     const cfg = this.readReleaseSchedule();
     if (!cfg.enabled) return undefined;
     try {
@@ -448,14 +598,14 @@ export class Scheduler {
     }
   }
 
-  describe(state: PluginState, now: Date = new Date()): {
+  describe(state: PluginState, now: Date = this.now()): {
     enabled: boolean;
     time: string;
     timezone: string;
+    weekday: number;
     periods: Period[];
     nextRunAt?: string;
     lastRunDate?: string;
-    catchUpMinutes: number;
     source: 'timer';
     releaseEnabled: boolean;
     releaseWeekday: number;
@@ -468,16 +618,16 @@ export class Scheduler {
   } {
     const schedule = this.readSchedule();
     const release = this.readReleaseSchedule();
-    const next = schedule.enabled ? this.next() : undefined;
+    const next = schedule.enabled ? this.next(now) : undefined;
     const nextRelease = release.enabled ? this.nextRelease(now) : undefined;
     return {
       enabled: schedule.enabled,
       time: schedule.time,
       timezone: schedule.timezone,
+      weekday: schedule.weekday,
       periods: schedule.periods,
       ...(next === undefined ? {} : { nextRunAt: next.toISOString() }),
       ...(state.lastRunAt === undefined ? {} : { lastRunDate: zonedDateString(new Date(state.lastRunAt), schedule.timezone) }),
-      catchUpMinutes: CATCH_UP_MINUTES,
       source: 'timer',
       // 发版行程的信息并列给出，界面/工具不必再去读设置才知道下一次何时跑。
       releaseEnabled: release.enabled,

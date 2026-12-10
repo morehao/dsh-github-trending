@@ -91,11 +91,19 @@ export function apply(
 
   const scheduler = new Scheduler({
     store,
-    isRunning: () => runner.running !== undefined,
+    isRunning: () => runner.busy,
     getTimer: () => get('timer') as TimerService | undefined,
-    run: async (_trigger, period) => {
-      const summary = await runner.run({ trigger: 'schedule', period });
-      log('schedule.run', { period, ok: summary.ok, skipped: summary.skipped, error: summary.error?.code });
+    run: async (job) => {
+      const summary = await runner.run({
+        trigger: 'schedule',
+        period: job.period,
+        date: job.localDate,
+        slotAt: job.slotAt,
+        periodKey: job.periodKey,
+      });
+      log('schedule.run', { period: job.period, date: job.localDate, ok: summary.ok, skipped: summary.skipped, error: summary.error?.code });
+      if (!summary.ok) return { kind: 'failed' as const, summary };
+      return { kind: summary.skipped ? ('skipped' as const) : ('delivered' as const), summary };
     },
     runReleases: async () => {
       const record = await runner.runReleases({ trigger: 'schedule' });
