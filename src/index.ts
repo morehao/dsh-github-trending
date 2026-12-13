@@ -38,7 +38,7 @@ export interface PluginContext {
   /** cordis 的服务就绪钩子：依赖被提供（或重提供）时回调，用于「晚到的服务」注册。 */
   inject?: (deps: string[], callback: (scope: PluginContext) => unknown) => unknown;
   logger?: PluginLogger;
-  webServer?: { register: (options: { kind: 'prefix'; path: string; handler: unknown }) => unknown };
+  webServer?: { register: (options: { kind: 'prefix'; path: string; handler: unknown; auth?: 'anonymous' | 'required' | 'deny' }) => unknown };
   [key: string]: unknown;
 }
 
@@ -176,7 +176,7 @@ export function apply(
     if (webServer === undefined || typeof webServer.register !== 'function') {
       throw new Error('webServer 服务不可用：插件需要它提供设置页与运行页');
     }
-    return webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler });
+    return webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler, auth: 'required' });
   };
   if (typeof ctx.effect === 'function') ctx.effect(register, 'dsh-github-trending:routes');
   else register();
