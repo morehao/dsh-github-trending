@@ -92,7 +92,9 @@ export function apply(
   const scheduler = new Scheduler({
     store,
     isRunning: () => runner.busy,
-    getTimer: () => get('timer') as TimerService | undefined,
+    // DSH 0.4.0 起 timer 服务键是 `std:timer`（`v0.4.0-alpha.2/cordis-std-timer`）；
+    // 旧键 `timer` 取不到，此时 Scheduler 会走 setInterval 兜底。
+    getTimer: () => get('std:timer') as TimerService | undefined,
     run: async (job) => {
       const summary = await runner.run({
         trigger: 'schedule',
